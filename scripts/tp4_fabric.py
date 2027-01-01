@@ -6,6 +6,9 @@ Reads ranked `node_inventory` output on stdin and prints a shell-friendly plan:
   topo mesh|ring|unsupported
   rails N                                         (ring only)
   ring <rank> <cw> <ccw> <cw_devs> <ccw_devs>     (ring only; comma-separated HCA devices)
+  nfs <worker> <server_ip> <client_ip>            (ring only; CX7 NFS endpoint for that worker)
+  route <rank> <dest_cidr> <via_ip>               (ring only; L3 hop for the rank opposite rank 0)
+  forward <rank> <if_a> <if_b>                    (ring only; relay FORWARD between those ifaces)
   rank <rank> <default_iface> <hcas> <gid>        (mesh only)
   peer <worker_rank> <ip>                         (mesh only; rank 0 -> worker CX7 address)
   missing <a> <b>                                 (unsupported only)
@@ -158,7 +161,73 @@ def emit_mesh(nodes, default, ranks, edge_map):
             print("peer", other, min(ips))
 
 
-def emit_ring(ranks, edge_map, pci_groups):
+def ip_on_network(nodes, rank, network):
+    for dev, _hca, iface, _gid in nodes.get(rank, []):
+        if iface.network == network:
+            return str(iface.ip), dev
+    return None, None
+
+
+def first_shared_network(edge_map, a, b):
+    links = edge_map.get((min(a, b), max(a, b))) or []
+    if not links:
+        return None
+    return links[0][0]
+
+
+def emit_ring_nfs(nodes, ranks, edge_map, order):
+    """Print CX7 NFS endpoints for a switchless ring.
+
+    Rank 0's two neighbors mount rank 0 directly. The opposite rank has no
+    shared CX7 subnet with rank 0, so it reaches rank 0 through rank 0's CW
+    neighbor: spark0 -> sparkCW, spark0 -> sparkCCW, sparkCW -> opposite.
+    """
+    if 0 not in ranks or len(order) != 4:
+        return False
+    cw = order[1]
+    ccw = order[-1]
+    opposite = next((r for r in order if r not in (0, cw, ccw)), None)
+    if opposite is None:
+        return False
+
+    emitted = []
+    for worker in ranks:
+        if worker == 0:
+            continue
+        if worker != opposite:
+            net = first_shared_network(edge_map, 0, worker)
+            if net is None:
+                return False
+            server_ip, _ = ip_on_network(nodes, 0, net)
+            client_ip, _ = ip_on_network(nodes, worker, net)
+            if not server_ip or not client_ip:
+                return False
+            emitted.append(("nfs", worker, server_ip, client_ip))
+            continue
+
+        net_r0 = first_shared_network(edge_map, 0, cw)
+        net_opp = first_shared_network(edge_map, cw, opposite)
+        if net_r0 is None or net_opp is None:
+            return False
+        server_ip, _ = ip_on_network(nodes, 0, net_r0)
+        relay_to_r0, relay_if_r0 = ip_on_network(nodes, cw, net_r0)
+        relay_to_opp, relay_if_opp = ip_on_network(nodes, cw, net_opp)
+        client_ip, _ = ip_on_network(nodes, opposite, net_opp)
+        if not all((server_ip, relay_to_r0, relay_if_r0, relay_to_opp, relay_if_opp, client_ip)):
+            return False
+        emitted.append(("nfs", opposite, server_ip, client_ip))
+        emitted.append(("route", opposite, str(net_r0), relay_to_opp))
+        emitted.append(("route", 0, str(net_opp), relay_to_r0))
+        emitted.append(("forward", cw, relay_if_opp, relay_if_r0))
+
+    if len([row for row in emitted if row[0] == "nfs"]) != len(ranks) - 1:
+        return False
+    for row in emitted:
+        print(*row)
+    return True
+
+
+def emit_ring(nodes, ranks, edge_map, pci_groups):
     found = find_ring(ranks, edge_map)
     if not found:
         return False
@@ -217,7 +286,7 @@ def emit_ring(ranks, edge_map, pci_groups):
     print("rails", rails)
     for row in rows:
         print("ring", *row)
-    return True
+    return emit_ring_nfs(nodes, ranks, edge_map, order)
 
 
 def main():
@@ -246,7 +315,7 @@ def main():
     if chosen == "mesh":
         emit_mesh(nodes, default, ranks, edge_map)
         return 0
-    if chosen == "ring" and emit_ring(ranks, edge_map, pci_groups):
+    if chosen == "ring" and emit_ring(nodes, ranks, edge_map, pci_groups):
         return 0
 
     print("topo unsupported")

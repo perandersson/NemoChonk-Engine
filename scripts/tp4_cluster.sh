@@ -204,7 +204,12 @@ for e in r0:
 
 declare -a NODE_DEV=() NODE_HCAS=() NODE_GID=() LINK_HEAD_ADDR=() LINK_WORKER_ADDR=()
 declare -a RING_CW=() RING_CCW=() RING_DEV_CW=() RING_DEV_CCW=()
+declare -a RING_NFS_SERVER=() RING_NFS_CLIENT=()
+declare -a RING_ROUTE_RANK=() RING_ROUTE_DEST=() RING_ROUTE_VIA=()
 RING_RAILS=0
+RING_FWD_RANK=""
+RING_FWD_IFA=""
+RING_FWD_IFB=""
 TOPO=""
 
 tp4_detect_links() {
@@ -254,6 +259,10 @@ tp4_detect_links() {
 
   TOPO=""; RING_RAILS=0; missing=""
   RING_CW=(); RING_CCW=(); RING_DEV_CW=(); RING_DEV_CCW=()
+  RING_NFS_SERVER=(); RING_NFS_CLIENT=()
+  RING_ROUTE_RANK=(); RING_ROUTE_DEST=(); RING_ROUTE_VIA=()
+  RING_FWD_RANK=""; RING_FWD_IFA=""; RING_FWD_IFB=""
+  NFS_BIND_ADDR="${NFS_BIND_ADDR:-}"
   while read -r kind a b c d e; do
     case "${kind}" in
       topo)
@@ -267,6 +276,20 @@ tp4_detect_links() {
         RING_CCW[a]="${c:-}"
         RING_DEV_CW[a]="${d:-}"
         RING_DEV_CCW[a]="${e:-}"
+        ;;
+      nfs)
+        RING_NFS_SERVER[a]="${b:-}"
+        RING_NFS_CLIENT[a]="${c:-}"
+        ;;
+      route)
+        RING_ROUTE_RANK+=("${a:-}")
+        RING_ROUTE_DEST+=("${b:-}")
+        RING_ROUTE_VIA+=("${c:-}")
+        ;;
+      forward)
+        RING_FWD_RANK="${a:-}"
+        RING_FWD_IFA="${b:-}"
+        RING_FWD_IFB="${c:-}"
         ;;
       rank)
         NODE_DEV[a]="${SOCKET_IFNAME:-${b}}"
@@ -328,6 +351,7 @@ tp4_detect_links() {
           || die "Incomplete ring topology plan for rank ${r}."
         log "Fabric topology: switchless 4-node ring (rank ${r}: CW->${RING_CW[r]} [${RING_DEV_CW[r]}], CCW->${RING_CCW[r]} [${RING_DEV_CCW[r]}], rails=${RING_RAILS})"
       done
+      tp4_enable_ring_cx7_nfs
       ;;
     *)
       die "Unsupported ConnectX-7 fabric: need a switched full mesh or a switchless 4-node ring (TP=4)${missing:+; missing direct links:${missing}}."
@@ -335,10 +359,115 @@ tp4_detect_links() {
   esac
 }
 
+tp4_ring_cx7_nfs_wanted() {
+  [[ "${TOPO:-}" == "ring" ]] || return 1
+  [[ "${WORKER_WEIGHTS:-nfs}" == "nfs" ]] || return 1
+  [[ "${NFS_FABRIC:-auto}" != "mgmt" ]] || return 1
+  [[ -z "${NFS_SERVER:-}" ]] || return 1
+  return 0
+}
+
+tp4_ensure_alpine() {
+  local rank="$1"
+  if [[ "${rank}" == "0" ]]; then
+    docker image inspect alpine:latest >/dev/null 2>&1 && return 0
+    docker pull alpine:latest >/dev/null || die "Could not pull alpine:latest on $(hostname) for CX7 NFS routing."
+  else
+    wssh_n "${rank}" docker image inspect alpine:latest >/dev/null 2>&1 && return 0
+    wssh_n "${rank}" docker pull alpine:latest >/dev/null \
+      || die "Could not pull alpine:latest on $(whost "${rank}") for CX7 NFS routing."
+  fi
+}
+
+tp4_docker_net() {
+  local rank="$1"
+  shift
+  if [[ "${rank}" == "0" ]]; then
+    docker run --rm --network host --cap-add NET_ADMIN --cap-add NET_RAW alpine:latest "$@"
+  else
+    wssh_n "${rank}" docker run --rm --network host --cap-add NET_ADMIN --cap-add NET_RAW alpine:latest "$@"
+  fi
+}
+
+tp4_enable_ring_cx7_nfs() {
+  tp4_ring_cx7_nfs_wanted || return 0
+
+  local i idx rank dest via server
+  for i in $(worker_ids); do
+    [[ -n "${RING_NFS_SERVER[i]:-}" && -n "${RING_NFS_CLIENT[i]:-}" ]] \
+      || die "Ring CX7 NFS plan is incomplete for rank ${i}."
+  done
+  [[ -n "${RING_FWD_RANK}" && -n "${RING_FWD_IFA}" && -n "${RING_FWD_IFB}" ]] \
+    || die "Ring CX7 NFS plan is missing the relay FORWARD interfaces."
+  (( ${#RING_ROUTE_RANK[@]} >= 2 )) || die "Ring CX7 NFS plan is missing relay routes."
+
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    for i in $(worker_ids); do
+      log "DRY_RUN: rank ${i} NFS ${RING_NFS_CLIENT[i]} -> ${RING_NFS_SERVER[i]}:${NFS_PORT} over CX7"
+    done
+    for idx in "${!RING_ROUTE_RANK[@]}"; do
+      log "DRY_RUN: rank ${RING_ROUTE_RANK[idx]} route ${RING_ROUTE_DEST[idx]} via ${RING_ROUTE_VIA[idx]}"
+    done
+    log "DRY_RUN: rank ${RING_FWD_RANK} FORWARD ${RING_FWD_IFA} <-> ${RING_FWD_IFB}"
+  else
+    for i in 0 $(worker_ids); do
+      tp4_ensure_alpine "${i}"
+    done
+
+    local fwd
+    fwd="$(tp4_docker_net "${RING_FWD_RANK}" cat /proc/sys/net/ipv4/ip_forward 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${fwd}" != "1" ]]; then
+      docker run --rm --privileged --network host alpine:latest sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 \
+        || true
+      if [[ "${RING_FWD_RANK}" != "0" ]]; then
+        wssh_n "${RING_FWD_RANK}" docker run --rm --privileged --network host alpine:latest sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 \
+          || true
+      fi
+      fwd="$(tp4_docker_net "${RING_FWD_RANK}" cat /proc/sys/net/ipv4/ip_forward 2>/dev/null | tr -d '[:space:]' || true)"
+      [[ "${fwd}" == "1" ]] || die "Rank ${RING_FWD_RANK} must enable IPv4 forwarding for CX7 NFS relay (net.ipv4.ip_forward=1)."
+    fi
+
+    for idx in "${!RING_ROUTE_RANK[@]}"; do
+      rank="${RING_ROUTE_RANK[idx]}"
+      dest="${RING_ROUTE_DEST[idx]}"
+      via="${RING_ROUTE_VIA[idx]}"
+      tp4_docker_net "${rank}" ip route replace "${dest}" via "${via}" \
+        || die "Could not install CX7 NFS route on rank ${rank}: ${dest} via ${via}."
+      log "Rank ${rank}: CX7 NFS route ${dest} via ${via}"
+    done
+
+    tp4_docker_net "${RING_FWD_RANK}" sh -c "
+      apk add -q iptables >/dev/null
+      iptables -C DOCKER-USER -i '${RING_FWD_IFA}' -o '${RING_FWD_IFB}' -j ACCEPT 2>/dev/null \
+        || iptables -I DOCKER-USER -i '${RING_FWD_IFA}' -o '${RING_FWD_IFB}' -j ACCEPT
+      iptables -C DOCKER-USER -i '${RING_FWD_IFB}' -o '${RING_FWD_IFA}' -j ACCEPT 2>/dev/null \
+        || iptables -I DOCKER-USER -i '${RING_FWD_IFB}' -o '${RING_FWD_IFA}' -j ACCEPT
+    " || die "Could not allow CX7 NFS forwarding on rank ${RING_FWD_RANK} (${RING_FWD_IFA} <-> ${RING_FWD_IFB})."
+    log "Rank ${RING_FWD_RANK}: CX7 NFS FORWARD ${RING_FWD_IFA} <-> ${RING_FWD_IFB}"
+
+    for i in $(worker_ids); do
+      server="${RING_NFS_SERVER[i]}"
+      wssh_n "${i}" ping -c 1 -W 2 "${server}" >/dev/null 2>&1 \
+        || die "Rank ${i} ($(whost "${i}")) cannot reach CX7 NFS server ${server}."
+    done
+  fi
+
+  for i in $(worker_ids); do
+    LINK_HEAD_ADDR[i]="${RING_NFS_SERVER[i]}"
+    LINK_WORKER_ADDR[i]="${RING_NFS_CLIENT[i]}"
+    log "Rank ${i} ($(whost "${i}")): NFS over CX7 ${LINK_WORKER_ADDR[i]} -> ${LINK_HEAD_ADDR[i]}:${NFS_PORT}"
+  done
+  [[ -n "${NFS_BIND_ADDR}" ]] || NFS_BIND_ADDR="0.0.0.0"
+}
+
 # --- Userspace NFS-Ganesha export on spark5 (no host sudo) ------------------------------------------------------------
 tp4_nfs_server() {
   local v="NFS_SERVER$1"
   printf '%s' "${!v:-${NFS_SERVER:-${LINK_HEAD_ADDR[$1]:-${MASTER_ADDR}}}}"
+}
+
+tp4_nfs_bind_addr() {
+  printf '%s' "${NFS_BIND_ADDR:-${NFS_SERVER:-${LINK_HEAD_ADDR[1]:-${MASTER_ADDR}}}}"
 }
 
 tp4_ensure_nfs_export() {
@@ -350,7 +479,10 @@ tp4_ensure_nfs_export() {
     return 0
   fi
 
-  local bind_ip="${NFS_SERVER:-${LINK_HEAD_ADDR[1]:-${MASTER_ADDR}}}"
+  local bind_ip probe_ip
+  bind_ip="$(tp4_nfs_bind_addr)"
+  probe_ip="${bind_ip}"
+  [[ "${probe_ip}" == "0.0.0.0" ]] && probe_ip="127.0.0.1"
   local -a client_ips=()
   local i ip
   if [[ -n "${NFS_CLIENT_IPS:-}" ]]; then
@@ -451,7 +583,7 @@ EOF
 
   local tries
   for (( tries = 0; tries < 40; tries++ )); do
-    if python3 -c 'import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), 1); s.close()' "${bind_ip}" "${NFS_PORT}" 2>/dev/null; then
+    if python3 -c 'import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), 1); s.close()' "${probe_ip}" "${NFS_PORT}" 2>/dev/null; then
       log "NFSv4.2 sidecar ${NFS_DOCKER_CONTAINER} ready on ${bind_ip}:${NFS_PORT} -> ${NFS_MODEL_PATH} (clients: ${client_ips[*]})"
       return 0
     fi

@@ -519,7 +519,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   echo "  MODEL           = ${HF_REPO_ID}"
   echo "  MODEL_DIR       = ${MODEL_DIR} (shards=$(flash_model_progress "${MODEL_DIR}"), complete=$(flash_model_complete "${MODEL_DIR}" && echo yes || echo no))"
   echo "  CLUSTER         = TP=${TP} | rank 0: $(hostname) (${MASTER_ADDR}) | workers: $(active_workers ', ')"
-  echo "  NFS             = ${WORKER_WEIGHTS} | container=${NFS_DOCKER_CONTAINER} (${NFS_DOCKER_IMAGE}) | ${MASTER_ADDR}:${NFS_PORT}:${NFS_MODEL_PATH} -> vol:${NFS_MODEL_VOLUME}"
+  echo "  NFS             = ${WORKER_WEIGHTS} | container=${NFS_DOCKER_CONTAINER} (${NFS_DOCKER_IMAGE}) | bind=$(tp4_nfs_bind_addr):${NFS_PORT}:${NFS_MODEL_PATH} -> vol:${NFS_MODEL_VOLUME}"
   echo "  RUNTIME_IMAGE   = ${TP4_IMAGE} (base=${CUDA_BASE_IMAGE}, hash=$(tp4_image_hash))"
   echo "  ENGINE_BIN      = ${ENGINE_BIN} ($([[ -x "${ENGINE_BIN}" ]] && echo present || echo not-built-yet))"
   echo "  QUANT/CAPACITY  = gdp=${GDP_QUANT} trunk=${TRUNK_QUANT} lm_head=${LM_HEAD_QUANT} mtp=${MTP_STEPS} ctx=${MAX_SEQ_LEN} slots=${MAX_SLOTS}"

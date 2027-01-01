@@ -69,6 +69,13 @@ class FabricPlannerTest(unittest.TestCase):
         self.assertEqual(rows[1], ["1", "2", "0", "mlx5_0,mlx5_2", "mlx5_1,mlx5_3"])
         self.assertEqual(rows[2], ["2", "3", "1", "mlx5_0,mlx5_2", "mlx5_1,mlx5_3"])
         self.assertEqual(rows[3], ["3", "0", "2", "mlx5_0,mlx5_2", "mlx5_1,mlx5_3"])
+        nfs = {int(f[0]): f[1:] for f in plan["nfs"]}
+        self.assertEqual(nfs[1], ["10.20.40.11", "10.20.40.12"])
+        self.assertEqual(nfs[3], ["10.20.46.11", "10.20.46.14"])
+        self.assertEqual(nfs[2], ["10.20.40.11", "10.20.42.13"])
+        self.assertEqual(plan["route"], [["2", "10.20.40.0/24", "10.20.42.12"],
+                                         ["0", "10.20.42.0/24", "10.20.40.12"]])
+        self.assertEqual(plan["forward"], [["1", "eth0", "eth1"]])
 
     def test_pci_parent_rail_flip(self):
         # On rank 0 the baseline heavy rails (CW edge 0 rail 0 = mlx5_0 and
@@ -123,6 +130,14 @@ class FabricPlannerTest(unittest.TestCase):
         self.assertEqual(rows[2][1:3], ["1", "0"])
         self.assertEqual(rows[1][1:3], ["3", "2"])
         self.assertEqual(rows[3][1:3], ["0", "1"])
+        nfs = {int(f[0]): f[1:] for f in plan["nfs"]}
+        # CW neighbor of rank 0 is rank 2, so the opposite rank 1 relays through rank 2.
+        self.assertEqual(nfs[2], ["10.0.1.1", "10.0.1.2"])
+        self.assertEqual(nfs[3], ["10.0.4.1", "10.0.4.2"])
+        self.assertEqual(nfs[1], ["10.0.1.1", "10.0.2.1"])
+        self.assertEqual(plan["route"], [["1", "10.0.1.0/24", "10.0.2.2"],
+                                         ["0", "10.0.2.0/24", "10.0.1.2"]])
+        self.assertEqual(plan["forward"], [["2", "b", "a"]])
 
     def test_mesh_existing_behavior(self):
         # Full switched mesh: every pair shares one CX7 subnet.
